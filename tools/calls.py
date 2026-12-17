@@ -200,6 +200,8 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
     try:
         current_defs = schemas.get_tool_definitions(enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
                                             quiet_mode=True, skip_tool_search_assembly=True) or []
+    except schemas.ToolCatalogUnavailable as exc:
+        return tool_error(str(exc), code="PLUGIN_RELOADING", execution_started=False), None
     except Exception:
         current_defs = []
     args = function_args or {}

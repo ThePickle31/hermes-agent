@@ -299,6 +299,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # first lookup (background discovery) is removed, not never created.
         self._saw_home = os.path.isdir(self.home_path)
         self._discovery_lock = threading.RLock()
+        self.tool_reload_generation = 0
         self._discovered: bool = False
         # The plugin tree the last sweep ran against (``plugin_tree_signature`` under ``owner_home``); None
         # before the first.
@@ -473,12 +474,37 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         registered = self._tui_message_injector
         return registered is not None and bool(registered[1](**kwargs))
 
+    def settled_tool_generation(self) -> int | None:
+        """Wait briefly for this profile's registrations before a deferred tool lookup.
+
+        Never hold the discovery lock across schema probes, remote searches or dispatch.
+        A loader cannot wait on its parent, and a gateway loop must stay responsive.
+        """
+        if not self._discovery_lock.acquire(blocking=False):
+            if in_plugin_load_worker():
+                return None
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                if not self._discovery_lock.acquire(timeout=5):
+                    return None
+            else:
+                return None
+        try:
+            return self.tool_reload_generation
+        finally:
+            self._discovery_lock.release()
+
     def tree_changed(self) -> bool:
         """Whether the plugin tree differs from the one the last sweep ran against. Read under this
         manager's own home, as the sweep reads it: the signature carries manifest paths, so a read under
         another spelling of the directory (a relative ``HERMES_HOME``, a link) would never compare equal."""
         with _plugin_home_scope(self.owner_home):
             return self.tree_signature != plugin_tree_signature()
+
+    # The lock is reentrant. A read by the sweep itself or after a failed sweep
+    # cannot use the registry until registration has completed successfully.
+    tool_catalog_ready = True
 
     def discover_and_load(self, force: bool = False) -> None:
         """Scan all plugin sources and load each plugin found; ``force`` unloads first so config
@@ -502,13 +528,16 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # ``on_plugins_reloaded`` reports previously-loaded plugins whose module was replaced or unloaded
             # so live adapters re-wire even when no newcomer appeared (#166360).
             loaded_before = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
+            self.tool_catalog_ready = False
             # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
             self.tree_signature = plugin_tree_signature()
             if force:
+                self.tool_reload_generation += 1
                 self.unload()  # the ledger owns teardown of process-global registries
             if env_var_enabled("HERMES_SAFE_MODE"):
                 logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
                 self._discovered = True
+                self.tool_catalog_ready = True
                 return
             # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
             # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
@@ -538,6 +567,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             except BaseException:
                 self._discovered = False
                 raise
+            self.tool_catalog_ready = True
             loaded_after = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
             reloaded_keys = [
                 k for k, old_mod in loaded_before.items()

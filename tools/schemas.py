@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any, Optional
 
+from hermes_cli import plugins
 from tools import context as tool_context, schema_sanitizer
 from tools.registry import (
     CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope, check_fn_verdict_window, discover_builtin_tools,
@@ -99,6 +100,41 @@ def _live_tool_defs_entry(cache_key: tuple) -> Optional[list[dict[str, Any]]]:
     return cached
 
 
+class ToolCatalogUnavailable(RuntimeError):
+    """No settled catalog could be read. Never interpret this as an empty selection."""
+
+
+class CatalogRead:
+    """Optimistic read of one profile. Never hold a discovery lock across availability checks."""
+
+    def __init__(self):
+        self.manager = plugins.get_plugin_manager()
+        # A long-lived process can first import schemas after updating plugins on disk.
+        settled = getattr(self.manager, "settled_tool_generation", None)
+        self.generation = settled() if settled is not None else 0
+        if self.generation is None or not getattr(self.manager, "tool_catalog_ready", True):
+            raise ToolCatalogUnavailable("Plugin discovery is in progress. Try again shortly.")
+
+    def current(self) -> bool:
+        return (getattr(self.manager, "tool_catalog_ready", True) and
+                self.generation == getattr(self.manager, "tool_reload_generation", 0))
+
+
+def _memoize(cache_key: tuple, result: list, expiry: float) -> list:
+    """Keep the first concurrent winner. Eviction and insertion share one critical section."""
+    with _tool_defs_cache_lock:
+        cached = _live_tool_defs_entry(cache_key)
+        if cached is not None:
+            return cached
+        if cache_key not in _tool_defs_cache and len(_tool_defs_cache) >= _TOOL_DEFS_CACHE_MAX:
+            evicted = next(iter(_tool_defs_cache))
+            _tool_defs_cache.pop(evicted)
+            _tool_defs_expiry.pop(evicted, None)
+        _tool_defs_cache[cache_key] = result
+        _tool_defs_expiry[cache_key] = expiry
+        return result
+
+
 def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
                          quiet_mode: bool = False, skip_tool_search_assembly: bool = False) -> list[dict[str, Any]]:
     """Tool definitions for model API calls, filtered by toolset.
@@ -108,41 +144,31 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
     skip_tool_search_assembly returns raw schemas for every enabled tool — only
     the tool_search bridge should use it (it reads the real, uncollapsed catalog).
     """
-    def compute():
-        return _compute_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode,
-                                         skip_tool_search_assembly=skip_tool_search_assembly)
-    if not quiet_mode:
-        return compute()
-    cache_key = _tool_defs_cache_key(enabled_toolsets, disabled_toolsets, skip_tool_search_assembly)
-    # Cache the freshly-computed list, but hand callers a shallow copy so downstream mutations (e.g.
-    # run_agent appending memory/LCM tool schemas to self.tools) don't poison the cache. Without this, a
-    # long-lived Gateway process accumulates duplicate tool names across agent inits and providers that
-    # enforce unique tool names (DeepSeek, Xiaomi MiMo, Moonshot Kimi) reject the request with HTTP 400.
-    # Mirrors the cache-hit path above. (issue #17335) Bound the cache with LRU eviction so a long-lived
-    # Gateway process doesn't accumulate entries unboundedly across the many distinct toolset/config
-    # fingerprints it sees over its lifetime (#19251).
-    with _tool_defs_cache_lock:
-        cached = _live_tool_defs_entry(cache_key) if cache_key is not None else None
-    if cached is None:
+    global _last_resolved_tool_names
+    for _ in range(2):
+        read = CatalogRead()
+        key = _tool_defs_cache_key(enabled_toolsets, disabled_toolsets, skip_tool_search_assembly) if quiet_mode else None
+        if key is not None:
+            with _tool_defs_cache_lock:
+                cached = _live_tool_defs_entry(key)
+            if cached is not None:
+                if not read.current():
+                    continue
+                _last_resolved_tool_names = [t["function"]["name"] for t in cached]
+                return list(cached)
+
+        selected: list[str] = []
         with check_fn_verdict_window() as verdict_expiry:
-            result = compute()
-        if cache_key is None:
-            return list(result)
-        with _tool_defs_cache_lock:
-            cached = _live_tool_defs_entry(cache_key)  # another thread may have filled it meanwhile
-            if cached is None:
-                if cache_key not in _tool_defs_cache and len(_tool_defs_cache) >= _TOOL_DEFS_CACHE_MAX:
-                    evicted = next(iter(_tool_defs_cache))
-                    _tool_defs_cache.pop(evicted)
-                    _tool_defs_expiry.pop(evicted, None)
-                _tool_defs_cache[cache_key] = cached = result
-                _tool_defs_expiry[cache_key] = verdict_expiry[0]
-    else:
-        global _last_resolved_tool_names
-        _last_resolved_tool_names = [t["function"]["name"] for t in cached]
-    # Always a shallow copy: run_agent appends memory/LCM schemas to its list; a
-    # shared list would accumulate duplicate names (HTTP 400 from DeepSeek/Kimi/MiMo).
-    return list(cached)
+            result = _compute_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode,
+                                               skip_tool_search_assembly=skip_tool_search_assembly, selected=selected)
+        if not read.current():
+            continue  # Discard the build before publishing either the memo or execute_code's fallback.
+        if key is not None:
+            result = _memoize(key, result, verdict_expiry[0])
+        _last_resolved_tool_names = selected
+        # Callers append memory/context schemas. Never hand them the memo itself (#17335).
+        return list(result)
+    raise ToolCatalogUnavailable("Plugin discovery changed the tool catalog. Try again shortly.")
 
 
 def _tool_defs_cache_key(
@@ -337,7 +363,8 @@ def _apply_dynamic_schemas(tool_defs: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
-                              quiet_mode: bool = False, skip_tool_search_assembly: bool = False) -> list[dict[str, Any]]:
+                              quiet_mode: bool = False, skip_tool_search_assembly: bool = False,
+                              *, selected: Optional[list[str]] = None) -> list[dict[str, Any]]:
     """Uncached implementation of :func:`get_tool_definitions`."""
     tools_to_include = _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode)
     # Selection is per schema, not per process/profile. Kanban's local checks
@@ -345,11 +372,12 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
     from tools.kanban_toolset_context import scoped_kanban_toolset_selection
     with scoped_kanban_toolset_selection(enabled_toolsets):
         filtered_tools = _apply_dynamic_schemas(registry.get_definitions(tools_to_include, quiet=quiet_mode))
-    global _last_resolved_tool_names
-    _last_resolved_tool_names = [t["function"]["name"] for t in filtered_tools]
+    names = [t["function"]["name"] for t in filtered_tools]
+    if selected is not None:
+        selected.extend(names)
 
     if not quiet_mode:
-        print(f"🛠️  Final tool selection ({len(filtered_tools)} tools): {', '.join(_last_resolved_tool_names)}"
+        print(f"🛠️  Final tool selection ({len(filtered_tools)} tools): {', '.join(names)}"
               if filtered_tools else "🛠️  No tools selected (all filtered out or unavailable)")
     # Normalize schema shapes llama.cpp's grammar converter rejects (bare
     # "type": "object", string-valued nodes from malformed MCP servers).

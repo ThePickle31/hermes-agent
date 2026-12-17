@@ -50,10 +50,8 @@ def _resolve_refresh_toolsets(agent, enabled_override, disabled_override):
         if disabled_override is not None:
             from agent.oneshot_footprint import agent_is_oneshot
             from tools.toolsets import session_disabled_toolsets
-            agent._configured_disabled_toolsets = disabled_override
             disabled = session_disabled_toolsets(
                 disabled_override, getattr(agent, "platform", None), oneshot=agent_is_oneshot(agent))
-        agent.enabled_toolsets, agent.disabled_toolsets = enabled, disabled
     return enabled, disabled
 
 
@@ -85,7 +83,7 @@ def _frozen_tool_names(registered: set) -> frozenset:
 
 
 def _publish_tool_snapshot(
-    agent, new_defs: list, new_names: set, *, snapshot_generation: int, built_generation: int, selection: tuple,
+    agent, new_defs: list, new_names: set, *, overrides, snapshot_generation: int, built_generation: int, selection: tuple,
     staged_engine_names: set, content_aware: bool, prefix_registered: Optional[set]) -> Optional[set]:
     """Single atomic read-diff-publish under ``_agent_tools_lock`` so ``added`` matches what
     was published and a stale (older-generation) rebuild can't overwrite a newer one. Returns
@@ -111,6 +109,10 @@ def _publish_tool_snapshot(
         # be missing from these definitions) and selection even when unchanged, so an in-flight older
         # caller can't clobber.
         agent._tool_snapshot_generation = max(published_gen, snapshot_generation)
+        if overrides is not None:
+            agent.enabled_toolsets, agent.disabled_toolsets, configured_disabled = overrides
+            if configured_disabled is not None:
+                agent._configured_disabled_toolsets = configured_disabled
         agent._tool_snapshot_selection = selection
         # Same name set: nothing to publish, unless the caller is content_aware
         # (explicit reload, compaction) and the serialized schema bytes moved.
@@ -150,20 +152,28 @@ def refresh_agent_mcp_tools(
     With ``preserve_prefix`` off (explicit ``/reload mcp``, and a rebuild before the
     first turn) a same-name schema change is published. The caller has already
     accepted the cache break, or nothing has been cached yet."""
-    from tools.schemas import get_tool_definitions
+    # health: allow PLC0415 -- importing schemas loads every tool and runs plugin discovery
+    from tools.schemas import CatalogRead, ToolCatalogUnavailable, get_tool_definitions
     from tools.registry import registry
     from tools.toolsets import agent_tool_surface, tool_selection_key
-    enabled, disabled = _resolve_refresh_toolsets(agent, enabled_override, disabled_override)
     # Generation captured BEFORE the slow get_tool_definitions call (a slower caller holding an
     # OLDER set must not clobber a newer one); definitions computed OUTSIDE the lock.
     snapshot_generation = registry._generation
     from agent.delegation_backends import adopt_built_backend, saved_backend
     built_backend = saved_backend()
-    new_defs = agent_tool_surface(agent, list(
-        get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled, quiet_mode=quiet_mode) or []))
+    try:
+        read = CatalogRead()
+        enabled, disabled = _resolve_refresh_toolsets(agent, enabled_override, disabled_override)
+        definitions = get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled, quiet_mode=quiet_mode)
+    except ToolCatalogUnavailable:
+        return set()  # Keep the previous selection until the next normal refresh.
+    overrides = None
+    if enabled_override is not None or disabled_override is not None:
+        overrides = (enabled, disabled, disabled_override)
+    new_defs = agent_tool_surface(agent, list(definitions or []), toolsets=(enabled, disabled))
     new_names = {_def_name(t) for t in new_defs}
     # Post-build families re-appended on LOCALS only; live attributes untouched until publish.
-    staged_engine_names = _reinject_post_build_tools(agent, new_defs, new_names)
+    staged_engine_names = _reinject_post_build_tools(agent, new_defs, new_names, enabled, disabled)
     _reinject_authorized_dynamic_tools(agent, new_defs, new_names)
     # Registry membership is read OUTSIDE ``_agent_tools_lock``: taking ``registry._lock``
     # under the tools lock would be the first nesting of the two.
@@ -179,8 +189,10 @@ def refresh_agent_mcp_tools(
         content_aware = True
     # Read after the build and the membership read: a registration that landed meanwhile counts as one.
     built_generation = registry._generation
+    if not read.current():
+        return set()  # Membership and definitions came from different plugin registrations.
     added = _publish_tool_snapshot(
-        agent, new_defs, new_names, snapshot_generation=snapshot_generation, built_generation=built_generation,
+        agent, new_defs, new_names, overrides=overrides, snapshot_generation=snapshot_generation, built_generation=built_generation,
         selection=tool_selection_key(enabled, disabled), staged_engine_names=staged_engine_names,
         content_aware=content_aware, prefix_registered=prefix_registered)
     backend_before = getattr(agent, "_delegation_backend", None)
@@ -368,6 +380,12 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     process that wrote the pin a pinned Tool Search bridge tool keeps its slot (it is synthesized, never
     registered, exactly as the between-turns refresh keeps it) and a tool new only because its ``check_fn``
     flipped stays out (``_pin_restore_held``)."""
+    # health: allow PLC0415 -- importing schemas loads every tool and runs plugin discovery
+    from tools.schemas import CatalogRead, ToolCatalogUnavailable
+    try:
+        read = CatalogRead()
+    except ToolCatalogUnavailable:
+        return False
     pinned, same_code, pinned_defs = _pinned_tool_defs(saved, {_def_name(t): t for t in _agent_tool_defs(agent)})
     if not pinned:
         return False
@@ -391,6 +409,8 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     merged = _refresh_name_dependent_defs(merged, {_def_name(d) for d in pinned_defs} - merged_names, fresh)
     # A pin keeps its bytes, except the ``device`` parameter, which follows the device this agent was built for.
     merged = apply_device_parameter(agent, merged)
+    if not read.current():
+        return False
     changed = merged != fresh_defs
     if changed:
         with _agent_tools_lock:
@@ -451,7 +471,7 @@ def _reinject_authorized_dynamic_tools(agent, tools_list: list, name_set: set) -
         name_set.add(MESSAGE_AGENT_TOOL_NAME)
 
 
-def _reinject_post_build_tools(agent, tools_list: list, name_set: set) -> set:
+def _reinject_post_build_tools(agent, tools_list: list, name_set: set, enabled, disabled) -> set:
     """Append memory-provider and context-engine tools onto the caller's staged ``tools_list``
     / ``name_set`` (never the live agent attributes), mirroring ``agent_init``'s post-build
     injection. Idempotent and fail-soft. Returns the context-engine routing names THIS rebuild
@@ -468,13 +488,12 @@ def _reinject_post_build_tools(agent, tools_list: list, name_set: set) -> set:
         getter = getattr(getattr(agent, attr, None) or None, method, None)
         return getter if callable(getter) else None
 
-    enabled = getattr(agent, "enabled_toolsets", None)
     try:
         get_mem_schemas = _schema_getter("_memory_manager", "get_all_tool_schemas")
         if get_mem_schemas is not None:
             from agent.memory_manager_tools import memory_provider_tools_enabled  # same gate inject_memory_provider_tools uses
             if memory_provider_tools_enabled(
-                    enabled, getattr(agent, "disabled_toolsets", None), memory_tool_present="memory" in name_set):
+                    enabled, disabled, memory_tool_present="memory" in name_set):
                 for schema in get_mem_schemas():
                     _add(schema)
     except Exception:

@@ -535,7 +535,7 @@ def agent_tool_drops(agent: Any) -> frozenset:
     return side_agent_tool_drops(agent) | session_platform_tool_drops(getattr(agent, "platform", None))
 
 
-def agent_tool_surface(agent: Any, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def agent_tool_surface(agent: Any, tools: list[dict[str, Any]], *, toolsets: Optional[tuple] = None) -> list[dict[str, Any]]:
     """*tools* as *agent* carries them: :func:`agent_tool_drops` removed and, in a one-shot session or a gateway
     session that joins its delegations in the turn (``delegation.gateway_mode``), the joined ``delegate_task``
     variant (``agent.oneshot_footprint.oneshot_tool_schemas``), and the ``device`` parameter when the agent was
@@ -546,8 +546,10 @@ def agent_tool_surface(agent: Any, tools: list[dict[str, Any]]) -> list[dict[str
     from tools.user_device.schema import apply_device_parameter
     drops = agent_tool_drops(agent)
     tools = [tool for tool in tools if (tool.get("function") or {}).get("name") not in drops] if drops else list(tools)
-    tools = apply_device_parameter(agent, tools, selected=lambda: _select_tool_names(
-        getattr(agent, "enabled_toolsets", None), getattr(agent, "disabled_toolsets", None), quiet_mode=True))
+    # An explicit refresh stages its selection until the new snapshot can be published.
+    if toolsets is None:
+        toolsets = getattr(agent, "enabled_toolsets", None), getattr(agent, "disabled_toolsets", None)
+    tools = apply_device_parameter(agent, tools, selected=lambda: _select_tool_names(*toolsets, quiet_mode=True))
     return oneshot_tool_schemas(tools) if agent_is_oneshot(agent) or agent_joins_delegation(agent) else tools
 
 
